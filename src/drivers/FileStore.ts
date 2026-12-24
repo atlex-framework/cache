@@ -51,6 +51,7 @@ export class FileStore implements CacheStore, LockProvider {
   private readonly prefix: string
   private readonly storageRoot: string
   private readonly dirMode: number
+  private readonly queues = new Map<string, Promise<unknown>>()
 
   public constructor(config: FileStoreConfig = {}) {
     this.prefix = config.prefix ?? ''
@@ -63,19 +64,8 @@ export class FileStore implements CacheStore, LockProvider {
   }
 
   public async get<TValue = unknown>(key: string): Promise<TValue | null> {
-    const file = await this.filePath(key)
-    try {
-      const body = await readFile(file, 'utf8')
-      const parsed = JSON.parse(body) as FilePayload
-      if (parsed.expiresAt !== null && parsed.expiresAt <= Date.now()) {
-        await this.safeUnlink(file)
-        return null
-      }
-      return decode<TValue>(parsed.value)
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return null
-      throw new CacheException('FileStore.get failed.', cause, 'file')
-    }
+    const payload = await this.readLive(await this.filePath(key))
+    return payload === null ? null : decode<TValue>(payload.value)
   }
 
   public async put(key: string, value: unknown, ttl?: number): Promise<boolean> {
@@ -132,23 +122,28 @@ export class FileStore implements CacheStore, LockProvider {
   }
 
   /**
-   * Not atomic across processes.
+   * Increment a numeric value, keeping any existing expiry; `ttl` applies only to a key without one.
+   * Calls for the same key are serialised within this process, so none is lost. Not atomic across
+   * processes: use the Redis store when several processes share one cache.
+   *
+   * @param key - Cache key.
+   * @param value - Increment amount (default 1).
+   * @param ttl - Seconds until the key expires, applied only when it has no expiry yet.
+   * @returns The new value.
    */
-  public async increment(key: string, value = 1): Promise<number> {
-    for (let i = 0; i < 3; i += 1) {
-      const current = (await this.get<number>(key)) ?? 0
-      const next = current + value
-      await this.put(key, next)
-      return next
-    }
-    throw new CacheException('FileStore.increment failed after retries.', undefined, 'file')
+  public async increment(key: string, value = 1, ttl?: number): Promise<number> {
+    return await this.serialized(key, async () => await this.adjust(key, value, ttl))
   }
 
   /**
-   * Not atomic across processes.
+   * Decrement a numeric value, keeping any existing expiry. Same guarantees as {@link increment}.
+   *
+   * @param key - Cache key.
+   * @param value - Decrement amount (default 1).
+   * @returns The new value.
    */
   public async decrement(key: string, value = 1): Promise<number> {
-    return await this.increment(key, -value)
+    return await this.serialized(key, async () => await this.adjust(key, -value))
   }
 
   public lock(name: string, seconds = 10, owner?: string): FileLock {
@@ -161,6 +156,49 @@ export class FileStore implements CacheStore, LockProvider {
 
   private lockDir(): string {
     return path.join(this.storageRoot, 'cache', 'locks')
+  }
+
+  private async adjust(key: string, by: number, ttl?: number): Promise<number> {
+    const file = await this.filePath(key)
+    const payload = await this.readLive(file)
+    const current = payload === null ? null : decode<unknown>(payload.value)
+    const next = (typeof current === 'number' ? current : 0) + by
+    let expiresAt = payload?.expiresAt ?? null
+    if (expiresAt === null && ttl !== undefined && ttl > 0) expiresAt = Date.now() + ttl * 1000
+    const body: FilePayload = { expiresAt, value: encode(next) }
+    await this.atomicWrite(file, JSON.stringify(body))
+    return next
+  }
+
+  /** Runs `task` after every earlier task queued for the same key in this process. */
+  private async serialized<TResult>(key: string, task: () => Promise<TResult>): Promise<TResult> {
+    const previous = this.queues.get(key) ?? Promise.resolve()
+    const run = previous.then(task, task)
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.queues.set(key, tail)
+    try {
+      return await run
+    } finally {
+      if (this.queues.get(key) === tail) this.queues.delete(key)
+    }
+  }
+
+  /** The stored payload, or null when the file is missing or expired (expired files are removed). */
+  private async readLive(file: string): Promise<FilePayload | null> {
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as FilePayload
+      if (parsed.expiresAt !== null && parsed.expiresAt <= Date.now()) {
+        await this.safeUnlink(file)
+        return null
+      }
+      return parsed
+    } catch (cause) {
+      if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return null
+      throw new CacheException('FileStore.get failed.', cause, 'file')
+    }
   }
 
   private async ensureDir(dir: string): Promise<void> {

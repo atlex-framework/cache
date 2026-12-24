@@ -118,22 +118,44 @@ export class MemoryStore implements CacheStore, LockProvider {
     return true
   }
 
-  public async increment(key: string, value = 1): Promise<number> {
-    const current = (await this.get<number>(key)) ?? 0
-    const next = current + value
-    await this.put(key, next)
-    return next
+  /**
+   * Increment a numeric value. Synchronous inside, so concurrent calls never lose a count.
+   * An existing expiry is kept; `ttl` applies only to a key without one.
+   *
+   * @param key - Cache key.
+   * @param value - Increment amount (default 1).
+   * @param ttl - Seconds until the key expires, applied only when it has no expiry yet.
+   * @returns The new value.
+   */
+  public async increment(key: string, value = 1, ttl?: number): Promise<number> {
+    return this.adjust(key, value, ttl)
   }
 
+  /**
+   * Decrement a numeric value, keeping any existing expiry.
+   *
+   * @param key - Cache key.
+   * @param value - Decrement amount (default 1).
+   * @returns The new value.
+   */
   public async decrement(key: string, value = 1): Promise<number> {
-    const current = (await this.get<number>(key)) ?? 0
-    const next = current - value
-    await this.put(key, next)
-    return next
+    return this.adjust(key, -value)
   }
 
   public lock(name: string, seconds = 10, owner?: string): MemoryLock {
     return new MemoryLock(this.withPrefix(`lock:${name}`), seconds, owner)
+  }
+
+  private adjust(key: string, by: number, ttl?: number): number {
+    const k = this.withPrefix(key)
+    const existing = this.map.get(k)
+    const live = existing !== undefined && !this.isExpired(existing) ? existing : undefined
+    const current = typeof live?.value === 'number' ? live.value : 0
+    const next = current + by
+    let expiresAt = live?.expiresAt ?? null
+    if (expiresAt === null && ttl !== undefined && ttl > 0) expiresAt = Date.now() + ttl * 1000
+    this.map.set(k, { value: next, expiresAt })
+    return next
   }
 
   private withPrefix(key: string): string {

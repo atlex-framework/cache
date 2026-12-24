@@ -80,8 +80,16 @@ export class TaggedCache {
     return await this.remember(key, 0, callback)
   }
 
-  public async increment(key: string, value = 1): Promise<number> {
-    return await this.store.increment(await this.taggedKey(key), value)
+  /**
+   * Increment a numeric value, keeping any existing expiry.
+   *
+   * @param key - Cache key.
+   * @param value - Increment amount (default 1).
+   * @param ttl - Seconds until the key expires, applied only when it has no expiry yet.
+   * @returns The new value.
+   */
+  public async increment(key: string, value = 1, ttl?: number): Promise<number> {
+    return await this.store.increment(await this.taggedKey(key), value, ttl)
   }
 
   public async decrement(key: string, value = 1): Promise<number> {

@@ -50,7 +50,7 @@ export class NullStore implements CacheStore {
     return true
   }
 
-  public async increment(_key: string, _value = 1): Promise<number> {
+  public async increment(_key: string, _value = 1, _ttl?: number): Promise<number> {
     return 0
   }
 

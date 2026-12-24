@@ -262,32 +262,25 @@ const completed = await lock.block(
 Limit request rates to prevent abuse:
 
 ```typescript
-const cache = CacheManager.store()
-const limiter = cache.rateLimiter('login-attempts', {
-  maxAttempts: 5,
-  decayMinutes: 15,
-})
+import { app } from '@atlex/core'
+import { RateLimiter } from '@atlex/cache'
 
-// Record a hit
-await limiter.hit()
+// Registered by CacheServiceProvider on the default store (or: new RateLimiter(store))
+const limiter = app.make<RateLimiter>(RateLimiter.name)
+const key = `login:${email}`
 
-// Get remaining attempts
-const remaining = await limiter.remaining()
-
-// Check if too many attempts
-if (remaining === 0) {
-  throw new Error('Too many login attempts')
+if (await limiter.tooManyAttempts(key, 5)) {
+  const seconds = await limiter.availableIn(key) // real time left in the window
+  throw new TooManyRequestsHttpException(`Try again in ${seconds} seconds.`)
 }
 
-// Reset the limiter
-await limiter.reset()
+await limiter.hit(key, 15 * 60) // 5 attempts per 15-minute window
 
-// Get total hits
-const hits = await limiter.hits()
-
-// Retry after delay
-const backoffSeconds = await limiter.retry()
+// After a successful login
+await limiter.clear(key)
 ```
+
+Windows are fixed: the first hit starts a window of `decaySeconds`, later hits never extend it, and when it has passed the counter starts again from zero. The counter's expiry is set in the same store step as the first count, so concurrent first hits cannot leave a counter that never expires.
 
 ## Available Drivers
 
@@ -398,10 +391,10 @@ async forget(key: string): Promise<boolean>
 // Delete all keys
 async flush(): Promise<void>
 
-// Increment numeric value
-async increment(key: string, value: number = 1): Promise<number>
+// Increment numeric value; keeps any expiry, ttl (seconds) applies only to a key without one
+async increment(key: string, value: number = 1, ttl?: number): Promise<number>
 
-// Decrement numeric value
+// Decrement numeric value; keeps any expiry
 async decrement(key: string, value: number = 1): Promise<number>
 
 // Get tagged cache instance
@@ -409,9 +402,6 @@ tags(...tags: string[]): TaggedCache
 
 // Get a lock
 lock(name: string, seconds?: number, owner?: string): Lock
-
-// Get a rate limiter
-rateLimiter(name: string, options: RateLimiterOptions): RateLimiter
 ```
 
 ### TaggedCache
@@ -450,26 +440,28 @@ async block(seconds: number, callback: () => Promise<any>, options?: BlockOption
 ### RateLimiter
 
 ```typescript
-// Record a hit
-async hit(): Promise<number>
+// Run callback and count a hit unless the limit is reached; false when limited
+async attempt(key: string, maxAttempts: number, callback: () => unknown, decaySeconds?: number): Promise<boolean>
 
-// Get number of hits
-async hits(): Promise<number>
+// Count one hit; returns hits in the current window
+async hit(key: string, decaySeconds?: number): Promise<number>
 
-// Get remaining attempts
-async remaining(): Promise<number>
+// Hits in the current window / hits left
+async attempts(key: string): Promise<number>
+async remaining(key: string, maxAttempts: number): Promise<number>
 
-// Reset the limiter
-async reset(): Promise<void>
+// True when the window has used up its hits
+async tooManyAttempts(key: string, maxAttempts: number): Promise<boolean>
 
-// Get retry backoff
-async retry(): Promise<number>
+// Whole seconds until the window ends (0 when there is none)
+async availableIn(key: string): Promise<number>
 
-// Check if limited
-async tooManyAttempts(): Promise<boolean>
+// Remove the counter and the window
+async resetAttempts(key: string): Promise<boolean>
+async clear(key: string): Promise<void>
 
-// Clear the limiter
-async clear(): Promise<void>
+// Named limiter: key and limits derived from each request
+for(name: string, callback: (request: unknown) => LimiterConfig): NamedLimiter
 ```
 
 ## Examples
@@ -520,19 +512,17 @@ export class PostRepository {
 ```typescript
 export async function handleLogin(request: Request): Promise<Response> {
   const email = request.body.email
-  const limiter = Cache.store().rateLimiter(`login:${email}`, {
-    maxAttempts: 5,
-    decayMinutes: 15,
-  })
+  const limiter = app.make<RateLimiter>(RateLimiter.name)
+  const key = `login:${email}`
 
-  if (await limiter.tooManyAttempts()) {
-    const retrySeconds = await limiter.retry()
+  if (await limiter.tooManyAttempts(key, 5)) {
+    const retrySeconds = await limiter.availableIn(key)
     return response.status(429).json({
       error: `Too many attempts. Try again in ${retrySeconds} seconds.`,
     })
   }
 
-  await limiter.hit()
+  await limiter.hit(key, 15 * 60)
 
   try {
     const user = await User.findByEmail(email)
@@ -540,7 +530,7 @@ export async function handleLogin(request: Request): Promise<Response> {
       return response.status(401).json({ error: 'Invalid credentials' })
     }
 
-    await limiter.reset()
+    await limiter.clear(key)
     return response.json({ token: user.generateToken() })
   } catch (error) {
     return response.status(500).json({ error: 'Login failed' })

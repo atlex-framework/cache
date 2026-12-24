@@ -33,6 +33,16 @@ function deserialize<TValue>(raw: string | null): TValue | null {
   return JSON.parse(raw) as TValue
 }
 
+/** INCRBY, then PEXPIRE only when a ttl is given and the key has no expiry (PTTL -1). */
+const INCREMENT_TTL_LUA = `
+local v = redis.call('INCRBY', KEYS[1], ARGV[1])
+local ttl = tonumber(ARGV[2])
+if ttl > 0 and redis.call('PTTL', KEYS[1]) == -1 then
+  redis.call('PEXPIRE', KEYS[1], ttl)
+end
+return v
+`
+
 /**
  * Redis-backed cache store (ioredis).
  */
@@ -185,9 +195,21 @@ export class RedisStore implements CacheStore, LockProvider {
     }
   }
 
-  public async increment(key: string, value = 1): Promise<number> {
+  /**
+   * Increment a numeric value atomically, keeping any existing expiry. With `ttl`, a key without
+   * expiry gets one in the same Lua script, so no client ever sees it without.
+   *
+   * @param key - Cache key.
+   * @param value - Increment amount (default 1).
+   * @param ttl - Seconds until the key expires, applied only when it has no expiry yet.
+   * @returns The new value.
+   */
+  public async increment(key: string, value = 1, ttl?: number): Promise<number> {
     try {
-      return await this.getClient().incrby(this.withPrefix(key), value)
+      const k = this.withPrefix(key)
+      if (ttl === undefined || ttl <= 0) return await this.getClient().incrby(k, value)
+      const res = await this.getClient().eval(INCREMENT_TTL_LUA, 1, k, value, Math.ceil(ttl * 1000))
+      return Number(res)
     } catch (cause) {
       throw new CacheException('RedisStore.increment failed.', cause, 'redis')
     }

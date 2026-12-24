@@ -77,13 +77,19 @@ export interface CacheStore {
   /**
    * Increment a numeric value by the given amount. Returns new value.
    *
+   * An existing expiry is kept. When `ttl` is given and the key is missing or has no expiry, the
+   * key expires `ttl` seconds from now, set in the same step as the increment so that no caller
+   * can observe the key without its expiry. An existing expiry is never extended.
+   *
    * @param key - Cache key.
    * @param value - Increment amount (default 1).
+   * @param ttl - Seconds until the key expires, applied only when it has no expiry yet.
+   * @returns The new value.
    */
-  increment(key: string, value?: number): Promise<number>
+  increment(key: string, value?: number, ttl?: number): Promise<number>
 
   /**
-   * Decrement a numeric value by the given amount. Returns new value.
+   * Decrement a numeric value by the given amount. Returns new value. An existing expiry is kept.
    *
    * @param key - Cache key.
    * @param value - Decrement amount (default 1).
